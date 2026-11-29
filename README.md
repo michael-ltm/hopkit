@@ -114,7 +114,7 @@ and [docs/security.md](docs/security.md).
   import/export `~/.ssh/config`, tag/group filtering
 - **v1.0** — Port forwarding, SFTP browse, signed release artifacts, strict known_hosts enforcement
 
-See [docs/specs/2026-05-13-sshm-design.md](docs/specs/2026-05-13-sshm-design.md) for the full design.
+Development notes (code map, checks, release steps): [docs/development.md](docs/development.md).
 
 ## Release Process (maintainers)
 
