@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file. Format: [Ke
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-04
+
+### Fixed
+- MCP `exec` returns when the command ends even if it left a background job
+  holding stdout/stderr (for example `cd dir && job > log &`, where the `&`
+  backgrounds the whole list). It used to wait until the timeout. The result
+  says `background_still_running`; the job keeps running.
+- `upload` creates missing remote parent directories instead of failing with a
+  bare "file does not exist", and its errors name the remote path.
+- `find_servers` no longer returns nothing when one query word matches no
+  server: if no server matches every word, the best partial matches come back
+  with `unmatched_terms` and `partial`.
+
+### Changed
+- MCP `exec` / `exec_multi` return at most 48 KiB per stream by default (head
+  and tail kept, `truncated` set); `max_output_bytes` changes it, 0 returns all
+  captured output. One chatty command no longer floods the caller's context.
+- The `exec` description and skill explain that many MCP clients move calls
+  running past ~120 s to the background: use `detach` plus short polls.
+
 ## [0.8.5] - 2026-11-27
 
 ### Added
