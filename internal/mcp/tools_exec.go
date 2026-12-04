@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -26,6 +27,60 @@ const detachLaunchTimeout = 15 * time.Second
 
 // execMultiConcurrency caps how many aliases exec_multi dials at once.
 const execMultiConcurrency = 8
+
+// defaultMaxOutputBytes caps each returned stream so one chatty command cannot
+// flood the caller's context; the remote side still captures up to
+// sshpkg.MaxCaptureBytes. max_output_bytes raises or lowers it per call.
+const defaultMaxOutputBytes = 48 * 1024
+
+// lingeringNote explains an exec that returned at its command's end while a
+// process it started in the background still held the output streams.
+const lingeringNote = "the command finished, but a process it started in the background still holds its stdout/stderr; " +
+	"returned without waiting for it (it keeps running). Redirect background jobs (> file 2>&1 < /dev/null) or use detach:true."
+
+// maxOutputBytes resolves max_output_bytes: absent = default, 0 = the full
+// captured output.
+func maxOutputBytes(args map[string]any) int {
+	v, ok := args["max_output_bytes"].(float64)
+	if !ok || v < 0 {
+		return defaultMaxOutputBytes
+	}
+	if v == 0 || v > float64(sshpkg.MaxCaptureBytes) {
+		return sshpkg.MaxCaptureBytes
+	}
+	return int(v)
+}
+
+// trimOutput keeps the first third and last two thirds of max bytes, cut on
+// UTF-8 boundaries, and says how much was left out in between.
+func trimOutput(s string, max int) (string, bool) {
+	if max <= 0 || len(s) <= max {
+		return s, false
+	}
+	head := max / 3
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	tail := len(s) - (max - head)
+	for tail < len(s) && !utf8.RuneStart(s[tail]) {
+		tail++
+	}
+	return s[:head] + fmt.Sprintf("\n[... %d bytes omitted; set max_output_bytes, or write the output to a file and read the part you need ...]\n", tail-head) + s[tail:], true
+}
+
+// execOutput masks secrets first (trimming must not split one and let its tail
+// through) and then trims to the requested size.
+func execOutput(out map[string]any, res *sshpkg.ExecResult, max int) {
+	stdout, cutOut := trimOutput(safety.MaskSecrets(res.Stdout), max)
+	stderr, cutErr := trimOutput(safety.MaskSecrets(res.Stderr), max)
+	out["stdout"], out["stderr"] = stdout, stderr
+	if res.Truncated || cutOut || cutErr {
+		out["truncated"] = true
+	}
+	if res.Lingering {
+		out["background_still_running"] = lingeringNote
+	}
+}
 
 var (
 	dialExecRemote       = sshpkg.Dial
@@ -113,18 +168,14 @@ func handleExec(ctx context.Context, deps Deps, args map[string]any) (any, error
 			audit(deps, safety.Entry{Tool: "exec", Alias: alias, Reason: reason,
 				Result: fmt.Sprintf("timed out after %s", timeout)})
 			out := map[string]any{
-				"alias":  alias,
-				"exit":   -1,
-				"stdout": safety.MaskSecrets(res.Stdout),
-				"stderr": safety.MaskSecrets(res.Stderr),
+				"alias": alias,
+				"exit":  -1,
 				"error": fmt.Sprintf("command timed out after %ds; raise timeout_seconds or use detach:true",
 					int(timeout.Seconds())),
 			}
+			execOutput(out, res, maxOutputBytes(args))
 			if errors.Is(err, context.DeadlineExceeded) {
 				out["timed_out"] = true
-			}
-			if res.Truncated {
-				out["truncated"] = true
 			}
 			return out, nil
 		}
@@ -136,15 +187,12 @@ func handleExec(ctx context.Context, deps Deps, args map[string]any) (any, error
 	if unsafe {
 		result += " (unsafe=true — filter bypassed)"
 	}
+	if res.Lingering {
+		result += " (background process still running)"
+	}
 	audit(deps, safety.Entry{Tool: "exec", Alias: alias, Reason: reason, Result: result})
-	out := map[string]any{
-		"alias": alias, "exit": res.ExitCode,
-		"stdout": safety.MaskSecrets(res.Stdout),
-		"stderr": safety.MaskSecrets(res.Stderr),
-	}
-	if res.Truncated {
-		out["truncated"] = true
-	}
+	out := map[string]any{"alias": alias, "exit": res.ExitCode}
+	execOutput(out, res, maxOutputBytes(args))
 	return out, nil
 }
 
@@ -335,9 +383,10 @@ func handleExecMulti(ctx context.Context, deps Deps, args map[string]any) (any, 
 			defer func() { <-sem }()
 			single, _ := handleExec(ctx, deps, map[string]any{
 				"alias": alias, "command": command, "reason": reason,
-				"unsafe":          args["unsafe"],
-				"timeout_seconds": args["timeout_seconds"],
-				"raw_environment": args["raw_environment"],
+				"unsafe":           args["unsafe"],
+				"timeout_seconds":  args["timeout_seconds"],
+				"raw_environment":  args["raw_environment"],
+				"max_output_bytes": args["max_output_bytes"],
 			})
 			ok, why := execOutcome(single)
 			mu.Lock()
@@ -387,14 +436,19 @@ func registerExecTools(s *server.MCPServer, deps Deps, names []string) []string 
 		mcp.WithDescription("Run in a noninteractive login shell with common POSIX install paths added (profile PATH wins; Windows refreshes user/system PATH; unknown shells unchanged). "+
 			"On macOS an explicitly enabled desktop agent supplies existing GitHub credentials only to gh; file operations stay in SSH. A missing CLI or unavailable credential here does not mean the desktop user is logged out. Use check_environment to diagnose. Dangerous commands are blocked unless unsafe=true. "+
 			"timeout_seconds bounds the run (0 = no timeout, default 60); on timeout the captured partial output is "+
-			"returned with timed_out=true. detach=true runs the command in the background and returns a platform-specific "+
-			"log_path to poll with tail_logs (ignores timeout_seconds). Requires reason; audited."),
+			"returned with timed_out=true. The call returns when the command ends even if it left a background process "+
+			"holding its output (background_still_running says so). Each stream is capped at max_output_bytes "+
+			"(default 48 KiB, head and tail kept, truncated=true). Some MCP clients move calls running past about "+
+			"120 s to the background, so for longer runs or waits use detach=true, which starts the command in the "+
+			"background and returns a platform-specific log_path to poll with tail_logs (ignores timeout_seconds). "+
+			"Requires reason; audited."),
 		mcp.WithString("alias", mcp.Description("server alias")),
 		mcp.WithString("command", mcp.Description("the shell command to run")),
 		mcp.WithBoolean("raw_environment", mcp.Description("retain exact sshd environment without login profiles or PATH additions; foreground only")),
 		mcp.WithString("reason", mcp.Description("why (required, audited)")),
 		mcp.WithBoolean("unsafe", mcp.Description("bypass the dangerous-command filter")),
 		mcp.WithNumber("timeout_seconds", mcp.Description("max seconds before the command is killed; 0 = no timeout; default 60")),
+		mcp.WithNumber("max_output_bytes", mcp.Description("max bytes returned per stream (head and tail kept); default 49152; 0 = everything captured (up to 256 KiB)")),
 		mcp.WithString("platform", mcp.Description("detach platform override: auto|posix|windows")),
 		mcp.WithBoolean("detach", mcp.Description("run the command in the background and return immediately (poll output with tail_logs)")))
 	s.AddTool(execTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -419,7 +473,8 @@ func registerExecTools(s *server.MCPServer, deps Deps, names []string) []string 
 		mcp.WithBoolean("raw_environment", mcp.Description("retain exact sshd environment without login profiles or PATH additions; foreground only")),
 		mcp.WithString("reason", mcp.Description("why (required, audited)")),
 		mcp.WithBoolean("unsafe", mcp.Description("bypass the dangerous-command filter")),
-		mcp.WithNumber("timeout_seconds", mcp.Description("max seconds per command before it is killed; 0 = no timeout; default 60")))
+		mcp.WithNumber("timeout_seconds", mcp.Description("max seconds per command before it is killed; 0 = no timeout; default 60")),
+		mcp.WithNumber("max_output_bytes", mcp.Description("max bytes returned per stream and alias; default 49152; 0 = everything captured")))
 	s.AddTool(multiTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		out, err := handleExecMulti(ctx, deps, req.GetArguments())
 		if err != nil {

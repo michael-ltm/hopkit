@@ -13,6 +13,9 @@ type ServerMatch struct {
 	Server    *Server
 	Score     int
 	MatchedOn []string
+	// UnmatchedTerms lists query words this server did not match. It is set
+	// only on partial results, returned when no server matches every word.
+	UnmatchedTerms []string
 }
 
 type searchField struct {
@@ -32,6 +35,10 @@ func SearchServers(servers map[string]*Server, query string) []ServerMatch {
 	}
 
 	matches := make([]ServerMatch, 0)
+	// Servers matching only some words, kept in case none matches all of them:
+	// one stray word ("prod-7w new-tg") should not hide the obvious server.
+	partial := make([]ServerMatch, 0)
+	partialHits := map[string]int{}
 	for alias, server := range servers {
 		if server == nil {
 			continue
@@ -54,7 +61,7 @@ func SearchServers(servers map[string]*Server, query string) []ServerMatch {
 
 		score := 0
 		matchedFields := map[string]bool{}
-		allTermsMatched := true
+		var unmatched []string
 		for _, term := range terms {
 			termMatched := false
 			for index, field := range fields {
@@ -66,11 +73,10 @@ func SearchServers(servers map[string]*Server, query string) []ServerMatch {
 				matchedFields[field.name] = true
 			}
 			if !termMatched {
-				allTermsMatched = false
-				break
+				unmatched = append(unmatched, term)
 			}
 		}
-		if !allTermsMatched {
+		if len(unmatched) == len(terms) {
 			continue
 		}
 
@@ -84,12 +90,23 @@ func SearchServers(servers map[string]*Server, query string) []ServerMatch {
 				matchedOn = append(matchedOn, field.name)
 			}
 		}
-		matches = append(matches, ServerMatch{
-			Alias: alias, Server: server, Score: score, MatchedOn: matchedOn,
-		})
+		match := ServerMatch{Alias: alias, Server: server, Score: score, MatchedOn: matchedOn}
+		if len(unmatched) > 0 {
+			match.UnmatchedTerms = unmatched
+			partial = append(partial, match)
+			partialHits[alias] = len(terms) - len(unmatched)
+			continue
+		}
+		matches = append(matches, match)
 	}
 
+	if len(matches) == 0 {
+		matches = partial
+	}
 	sort.Slice(matches, func(i, j int) bool {
+		if hi, hj := partialHits[matches[i].Alias], partialHits[matches[j].Alias]; hi != hj {
+			return hi > hj
+		}
 		if matches[i].Score != matches[j].Score {
 			return matches[i].Score > matches[j].Score
 		}

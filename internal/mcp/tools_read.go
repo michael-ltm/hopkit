@@ -127,6 +127,7 @@ func handleFindServers(_ context.Context, deps Deps, args map[string]any) (any, 
 		LastUsed    *time.Time `json:"last_used,omitempty"`
 		Score       int        `json:"score"`
 		MatchedOn   []string   `json:"matched_on"`
+		Unmatched   []string   `json:"unmatched_terms,omitempty"`
 	}
 	now := time.Now()
 	list := make([]entry, 0, len(matches))
@@ -137,10 +138,14 @@ func handleFindServers(_ context.Context, deps Deps, args map[string]any) (any, 
 			Host: safety.MaskSecrets(match.Server.Host), LastStatus: match.Server.LastStatus,
 			LastChecked: optionalTimestamp(match.Server.LastChecked), StatusStale: config.StatusStale(match.Server, now),
 			Platform: match.Server.Platform, LastUsed: optionalTimestamp(match.Server.LastUsed),
-			Score: match.Score, MatchedOn: match.MatchedOn,
+			Score: match.Score, MatchedOn: match.MatchedOn, Unmatched: match.UnmatchedTerms,
 		})
 	}
-	return map[string]any{"query": query, "matches": list, "metadata_untrusted": true}, nil
+	out := map[string]any{"query": query, "matches": list, "metadata_untrusted": true}
+	if len(list) > 0 && len(list[0].Unmatched) > 0 {
+		out["partial"] = "no server matched every word; these match some of them (see unmatched_terms)"
+	}
+	return out, nil
 }
 
 func optionalTimestamp(value time.Time) *time.Time {
@@ -329,7 +334,7 @@ func registerReadTools(s *server.MCPServer, deps Deps, names []string) []string 
 	}
 	reg("list_servers", "List all configured servers (host IPs masked). last_status is a recorded observation, not a live probe: status_stale marks one older than 15 minutes or of unknown age, so run check_ssh before concluding a stale host is offline.", handleListServers)
 	findTool := mcp.NewTool("find_servers",
-		mcp.WithDescription("Find the best servers for an intent using AI-safe alias, description, group, tags, user, and host metadata. Private notes are excluded. last_status is recorded, not live; verify status_stale entries with check_ssh."),
+		mcp.WithDescription("Find the best servers for an intent using AI-safe alias, description, group, tags, user, and host metadata. Servers matching every query word are returned; when none does, the servers matching the most words are returned with unmatched_terms and partial set, so one stray word does not hide the right server. Private notes are excluded. last_status is recorded, not live; verify status_stale entries with check_ssh."),
 		mcp.WithString("query", mcp.Required(), mcp.Description("intent or capability query, e.g. 'windows dynamic-debug cdb'")),
 		mcp.WithNumber("limit", mcp.Description("maximum results, 1..20; default 5")))
 	s.AddTool(findTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

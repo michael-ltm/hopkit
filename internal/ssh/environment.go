@@ -2,6 +2,8 @@ package ssh
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"path"
@@ -65,54 +67,83 @@ func loginUserCommand(shell, command string) string {
 // conventional installation directories after loading the user login shell. Raw Exec stays available for protocol
 // probes and callers requiring the exact sshd environment.
 func (c *Client) PrepareUserCommand(ctx context.Context, command string) (string, error) {
+	prepared, _, err := c.prepareUserCommand(ctx, command, "")
+	return prepared, err
+}
+
+// prepareUserCommand also reports whether the command runs in a POSIX login
+// shell; posixPrefix is inserted before command only in that case.
+func (c *Client) prepareUserCommand(ctx context.Context, command, posixPrefix string) (string, bool, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	res, err := c.Exec(probeCtx, shellProbe)
 	if ctx.Err() != nil {
-		return "", ctx.Err()
+		return "", false, ctx.Err()
 	}
 	if err != nil {
-		return "", fmt.Errorf("inspect remote execution environment: %w", err)
+		return "", false, fmt.Errorf("inspect remote execution environment: %w", err)
 	}
 	if res.ExitCode == 0 && supportedUserShell(res.Stdout) {
-		return loginUserCommand(userShell(res.Stdout), command), nil
+		return loginUserCommand(userShell(res.Stdout), posixPrefix+command), true, nil
 	}
 	win, err := c.Exec(probeCtx, "cmd /c ver")
 	if err != nil {
-		return "", fmt.Errorf("inspect native shell: %w", err)
+		return "", false, fmt.Errorf("inspect native shell: %w", err)
 	}
 	if strings.Contains(strings.ToLower(win.Stdout), "windows") {
 		which, err := c.Exec(probeCtx, "echo %COMSPEC%")
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		text := strings.ToLower(strings.TrimSpace(which.Stdout))
 		if strings.HasSuffix(text, "cmd.exe") {
-			return windowsUserCommand(command, true), nil
+			return windowsUserCommand(command, true), false, nil
 		}
 		// In PowerShell the CMD expansion is a literal. Confirm the shell before
 		// interpreting caller commands as PowerShell.
 		ps, err := c.Exec(probeCtx, "$PSVersionTable.PSEdition")
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		edition := strings.TrimSpace(ps.Stdout)
 		if edition == "Desktop" {
-			return windowsUserCommand(command, false), nil
+			return windowsUserCommand(command, false), false, nil
 		}
 		if edition == "Core" {
-			return strings.Replace(windowsUserCommand(command, false), "powershell.exe ", "pwsh.exe ", 1), nil
+			return strings.Replace(windowsUserCommand(command, false), "powershell.exe ", "pwsh.exe ", 1), false, nil
 		}
 	}
-	return command, nil
+	return command, false, nil
 }
 
+// ExecUser runs command in the owning user's login shell. On POSIX shells the
+// wrapper reports the command's end through an EXIT trap, so a command that
+// leaves a background job holding stdout/stderr still returns when it ends
+// (see ExecUntilDone). Windows shells keep the plain wait.
 func (c *Client) ExecUser(ctx context.Context, command string) (*ExecResult, error) {
-	prepared, err := c.PrepareUserCommand(ctx, command)
+	marker := newDoneMarker()
+	prepared, posix, err := c.prepareUserCommand(ctx, command, doneTrap(marker))
 	if err != nil {
 		return &ExecResult{ExitCode: -1}, err
 	}
-	return c.Exec(ctx, prepared)
+	if !posix {
+		return c.Exec(ctx, prepared)
+	}
+	return c.ExecUntilDone(ctx, prepared, marker)
+}
+
+// newDoneMarker is unique per call so command output cannot fake it.
+func newDoneMarker() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "__HOPKIT_DONE_" + hex.EncodeToString(b[:]) + "__"
+}
+
+// doneTrap prints marker and the exit status to stderr when the shell exits,
+// including on an explicit `exit`. A command that replaces the EXIT trap or
+// execs another program simply falls back to the plain wait.
+func doneTrap(marker string) string {
+	return "trap 'sshm_done_rc=$?; printf \"\\n%s%s\\n\" \"" + marker + "\" \"$sshm_done_rc\" >&2' EXIT\n"
 }
 
 func (c *Client) StreamExecUser(ctx context.Context, command string, stdout, stderr io.Writer) (int, error) {

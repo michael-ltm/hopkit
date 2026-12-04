@@ -1,11 +1,14 @@
 package mcp
 
 import (
+	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/michael-ltm/hopkit/internal/config"
+	"github.com/pkg/sftp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,4 +106,45 @@ func TestExpandLocalHome(t *testing.T) {
 	got, err = expandLocalHome("relative/path")
 	require.NoError(t, err)
 	require.Equal(t, "relative/path", got)
+}
+
+// pipeSFTP serves the local filesystem over an in-process SFTP connection.
+func pipeSFTP(t *testing.T) *sftp.Client {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	srv, err := sftp.NewServer(serverConn)
+	require.NoError(t, err)
+	go func() { _ = srv.Serve() }()
+	cli, err := sftp.NewClientPipe(clientConn, clientConn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cli.Close(); _ = srv.Close() })
+	return cli
+}
+
+func TestUploadCreatesMissingRemoteDirectories(t *testing.T) {
+	sc := pipeSFTP(t)
+	local := filepath.Join(t.TempDir(), "chunk.bin")
+	require.NoError(t, os.WriteFile(local, []byte("payload"), 0o600))
+	remote := filepath.ToSlash(filepath.Join(t.TempDir(), "new", "nested", "chunk.bin"))
+
+	res, err := uploadLocalFile(context.Background(), sc, local, remote, transferFileOptions{})
+	require.NoError(t, err)
+	require.EqualValues(t, 7, res.BytesCopied)
+	got, err := os.ReadFile(filepath.FromSlash(remote))
+	require.NoError(t, err)
+	require.Equal(t, "payload", string(got))
+}
+
+func TestUploadNamesTheRemotePathOnFailure(t *testing.T) {
+	sc := pipeSFTP(t)
+	local := filepath.Join(t.TempDir(), "chunk.bin")
+	require.NoError(t, os.WriteFile(local, []byte("x"), 0o600))
+	// A regular file where a directory is needed cannot be created over.
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	remote := filepath.ToSlash(filepath.Join(blocker, "sub", "chunk.bin"))
+
+	_, err := uploadLocalFile(context.Background(), sc, local, remote, transferFileOptions{})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), filepath.ToSlash(filepath.Join(blocker, "sub")))
 }

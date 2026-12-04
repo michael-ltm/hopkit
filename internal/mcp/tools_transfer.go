@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -186,6 +187,7 @@ type sftpClient interface {
 	Stat(path string) (os.FileInfo, error)
 	Rename(oldname, newname string) error
 	Remove(path string) error
+	MkdirAll(path string) error
 }
 
 func downloadRemoteFile(ctx context.Context, sc sftpClient, remotePath, localPath string, opts transferFileOptions) (transferResult, error) {
@@ -233,6 +235,13 @@ func uploadLocalFile(ctx context.Context, sc sftpClient, localPath, remotePath s
 		return transferResult{}, err
 	}
 
+	// Like a local copy into a new folder: create missing remote parent
+	// directories instead of failing with a bare "file does not exist".
+	if dir := path.Dir(remotePath); dir != "." && dir != "/" {
+		if err := sc.MkdirAll(dir); err != nil {
+			return transferResult{}, fmt.Errorf("create remote directory %s: %w", dir, err)
+		}
+	}
 	flags := os.O_CREATE | os.O_WRONLY
 	if offset > 0 {
 		flags |= os.O_APPEND
@@ -241,7 +250,7 @@ func uploadLocalFile(ctx context.Context, sc sftpClient, localPath, remotePath s
 	}
 	dst, err := sc.OpenFile(partPath, flags)
 	if err != nil {
-		return transferResult{}, err
+		return transferResult{}, fmt.Errorf("open remote file %s: %w", partPath, err)
 	}
 	buf := make([]byte, 1024*1024)
 	var copied int64
